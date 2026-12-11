@@ -1,0 +1,17 @@
+---
+description: Keep Laravel PHP style CI-green with Pint
+globs: backend/**/*.php
+alwaysApply: false
+---
+
+# Laravel Pint
+
+CI runs `./vendor/bin/pint --test` in `backend/`. Style drift fails the build.
+
+After editing any `backend/**/*.php` file:
+
+1. Run `cd backend && ./vendor/bin/pint` on the changed files (or the whole backend).
+2. Prefer imported / short type names (`Throwable`) over leading-backslash FQCN (`\Throwable`) — Pint's `fully_qualified_strict_types` rule.
+3. Keep `! $x` spacing (space after `!`) — Pint's `not_operator_with_successor_space`.
+
+Do not leave Pint failures for the user to discover in CI.

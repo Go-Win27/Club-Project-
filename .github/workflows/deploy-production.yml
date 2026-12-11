@@ -1,0 +1,231 @@
+# Deploy production after CI passes on main (every merged PR).
+#
+# Flow:
+#   PR → CI → merge to main → CI on main → this workflow
+#     ├─ API:  rsync backend → Hostinger → post-deploy.sh (composer/migrate/cache)
+#     ├─ Web:  Vercel Git (production branch = main) and/or optional deploy hook
+#     └─ Verify public health endpoints
+#
+# Data safety: rsync never touches .env / storage/app / storage/logs;
+# post-deploy only runs additive migrate --force (never fresh/wipe).
+
+name: Deploy Production
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      skip_web:
+        description: "Skip Vercel deploy-hook trigger"
+        type: boolean
+        default: false
+      skip_verify:
+        description: "Skip health checks"
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  gate:
+    name: Gate (CI green)
+    runs-on: ubuntu-latest
+    outputs:
+      should_deploy: ${{ steps.check.outputs.should_deploy }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - name: Decide
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          conclusion="${{ github.event.workflow_run.conclusion }}"
+          sha="${{ github.event.workflow_run.head_sha }}"
+          echo "CI conclusion=$conclusion sha=$sha"
+          if [ "$conclusion" = "success" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "::warning::Skipping deploy — CI did not succeed ($conclusion)"
+          fi
+
+  deploy-api:
+    name: Backend → Hostinger
+    needs: gate
+    if: needs.gate.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+
+      - name: Validate Hostinger secrets
+        env:
+          HOSTINGER_SSH_HOST: ${{ secrets.HOSTINGER_SSH_HOST }}
+          HOSTINGER_SSH_USER: ${{ secrets.HOSTINGER_SSH_USER }}
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          HOSTINGER_API_PATH: ${{ secrets.HOSTINGER_API_PATH }}
+        run: |
+          missing=0
+          for name in HOSTINGER_SSH_HOST HOSTINGER_SSH_USER HOSTINGER_SSH_KEY HOSTINGER_API_PATH; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing secret: $name"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Setup SSH
+        env:
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          HOSTINGER_SSH_HOST: ${{ secrets.HOSTINGER_SSH_HOST }}
+          HOSTINGER_SSH_PORT: ${{ secrets.HOSTINGER_SSH_PORT }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$HOSTINGER_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          PORT="${HOSTINGER_SSH_PORT:-22}"
+          ssh-keyscan -p "$PORT" -H "$HOSTINGER_SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          {
+            echo "Host hostinger-campus-api"
+            echo "  HostName $HOSTINGER_SSH_HOST"
+            echo "  User ${{ secrets.HOSTINGER_SSH_USER }}"
+            echo "  Port $PORT"
+            echo "  IdentityFile ~/.ssh/deploy_key"
+            echo "  IdentitiesOnly yes"
+            echo "  StrictHostKeyChecking accept-new"
+            echo "  ServerAliveInterval 30"
+            echo "  ServerAliveCountMax 10"
+          } > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+      - name: Ensure remote app directory
+        run: ssh hostinger-campus-api "mkdir -p '${{ secrets.HOSTINGER_API_PATH }}'"
+
+      - name: Rsync backend (preserve .env + storage data)
+        run: |
+          rsync -az --delete --checksum \
+            -e "ssh" \
+            --exclude '.env' \
+            --exclude '.env.backup' \
+            --exclude 'vendor/' \
+            --exclude 'node_modules/' \
+            --exclude 'storage/app/' \
+            --exclude 'storage/logs/' \
+            --exclude 'storage/framework/' \
+            --exclude 'storage/pail/' \
+            --exclude 'bootstrap/cache/*.php' \
+            --exclude '.phpunit.result.cache' \
+            --exclude 'tests/' \
+            --exclude 'phpunit.xml' \
+            ./backend/ \
+            "hostinger-campus-api:${{ secrets.HOSTINGER_API_PATH }}/"
+
+      - name: Upload post-deploy script
+        run: |
+          scp ./deploy/hostinger/post-deploy.sh \
+            "hostinger-campus-api:${{ secrets.HOSTINGER_API_PATH }}/post-deploy.sh"
+          ssh hostinger-campus-api "chmod +x '${{ secrets.HOSTINGER_API_PATH }}/post-deploy.sh'"
+
+      - name: Run post-deploy on Hostinger (composer / migrate / cache)
+        run: |
+          ssh hostinger-campus-api \
+            "cd '${{ secrets.HOSTINGER_API_PATH }}' && bash ./post-deploy.sh"
+
+      - name: API health (direct)
+        run: |
+          set -e
+          URL="${API_PUBLIC_URL:-https://skillcrunch.in/campus/public}/api/v1/health"
+          echo "Checking $URL"
+          for i in 1 2 3 4 5; do
+            if curl -fsS --max-time 20 "$URL"; then
+              echo
+              exit 0
+            fi
+            echo "retry $i…"
+            sleep 5
+          done
+          echo "::error::API health check failed"
+          exit 1
+        env:
+          API_PUBLIC_URL: ${{ vars.API_PUBLIC_URL }}
+
+  deploy-web:
+    name: Frontend → Vercel
+    needs: gate
+    if: needs.gate.outputs.should_deploy == 'true' && (github.event_name != 'workflow_dispatch' || inputs.skip_web == false)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Vercel production deploy hook (optional)
+        env:
+          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$VERCEL_DEPLOY_HOOK_URL" ]; then
+            echo "No VERCEL_DEPLOY_HOOK_URL secret."
+            echo "Relying on Vercel Git integration (Production Branch = main)."
+            echo "Set a Deploy Hook in Vercel → Settings → Git if you want an explicit trigger."
+            exit 0
+          fi
+          echo "POSTing Vercel deploy hook…"
+          curl -fsS -X POST "$VERCEL_DEPLOY_HOOK_URL"
+          echo
+          echo "Vercel deploy requested."
+
+      - name: Note
+        run: |
+          echo "Vercel builds the frontend from the same main SHA."
+          echo "Ensure Production Branch is main and CAMPUS_API_ORIGIN is set."
+
+  verify:
+    name: Verify frontend ↔ API
+    needs: [deploy-api, deploy-web]
+    if: |
+      always() &&
+      needs.deploy-api.result == 'success' &&
+      (needs.deploy-web.result == 'success' || needs.deploy-web.result == 'skipped') &&
+      (github.event_name != 'workflow_dispatch' || inputs.skip_verify == false)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Health checks
+        env:
+          API_PUBLIC_URL: ${{ vars.API_PUBLIC_URL }}
+          FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+        run: |
+          set -e
+          API_PUBLIC_URL="${API_PUBLIC_URL:-https://skillcrunch.in/campus/public}"
+          FRONTEND_URL="${FRONTEND_URL:-https://campus.skillcrunch.in}"
+          check() {
+            local label="$1" url="$2"
+            echo "==> $label: $url"
+            for i in 1 2 3 4 5 6; do
+              code="$(curl -sS -o /tmp/body -w '%{http_code}' --max-time 25 "$url" || echo fail)"
+              if [ "$code" = "200" ]; then
+                echo "OK $code"
+                return 0
+              fi
+              echo "got $code — retry $i"
+              sleep 8
+            done
+            echo "::error::$label failed"
+            head -c 300 /tmp/body || true
+            return 1
+          }
+          check "API direct" "${API_PUBLIC_URL}/api/v1/health"
+          check "Frontend" "${FRONTEND_URL}/"
+          check "API via frontend proxy" "${FRONTEND_URL}/api/v1/health"
+          echo "All checks passed — production connected."

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Format staged backend PHP with Laravel Pint before commit.
+# Enable once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+pint="$repo_root/backend/vendor/bin/pint"
+
+if [[ ! -x "$pint" ]]; then
+  exit 0
+fi
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '^backend/.*\.php$' || true)
+if [[ -z "$staged" ]]; then
+  exit 0
+fi
+
+rel_args=()
+while IFS= read -r f; do
+  [[ -z "$f" ]] && continue
+  rel_args+=("${f#backend/}")
+done <<< "$staged"
+
+(
+  cd "$repo_root/backend"
+  ./vendor/bin/pint "${rel_args[@]}"
+)
+
+# Re-stage formatted files
+while IFS= read -r f; do
+  [[ -z "$f" ]] && continue
+  git add -- "$f"
+done <<< "$staged"

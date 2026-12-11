@@ -1,0 +1,93 @@
+# Manual / emergency API-only deploy to Hostinger.
+# Normal path: merge to main → CI → Deploy Production (deploy-production.yml).
+#
+# Use this when you need to push API without waiting for a full CI cycle,
+# or when debugging Hostinger rsync/post-deploy in isolation.
+
+name: Deploy API (manual)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Rsync to Hostinger
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate secrets
+        env:
+          HOSTINGER_SSH_HOST: ${{ secrets.HOSTINGER_SSH_HOST }}
+          HOSTINGER_SSH_USER: ${{ secrets.HOSTINGER_SSH_USER }}
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          HOSTINGER_API_PATH: ${{ secrets.HOSTINGER_API_PATH }}
+        run: |
+          missing=0
+          for name in HOSTINGER_SSH_HOST HOSTINGER_SSH_USER HOSTINGER_SSH_KEY HOSTINGER_API_PATH; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing secret: $name"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Setup SSH
+        env:
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          HOSTINGER_SSH_HOST: ${{ secrets.HOSTINGER_SSH_HOST }}
+          HOSTINGER_SSH_PORT: ${{ secrets.HOSTINGER_SSH_PORT }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$HOSTINGER_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          PORT="${HOSTINGER_SSH_PORT:-22}"
+          ssh-keyscan -p "$PORT" -H "$HOSTINGER_SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          {
+            echo "Host hostinger-campus-api"
+            echo "  HostName $HOSTINGER_SSH_HOST"
+            echo "  User ${{ secrets.HOSTINGER_SSH_USER }}"
+            echo "  Port $PORT"
+            echo "  IdentityFile ~/.ssh/deploy_key"
+            echo "  IdentitiesOnly yes"
+            echo "  StrictHostKeyChecking accept-new"
+          } > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+      - name: Ensure remote app directory
+        run: ssh hostinger-campus-api "mkdir -p '${{ secrets.HOSTINGER_API_PATH }}'"
+
+      - name: Rsync backend
+        run: |
+          rsync -az --delete --checksum \
+            -e "ssh" \
+            --exclude '.env' \
+            --exclude '.env.backup' \
+            --exclude 'vendor/' \
+            --exclude 'node_modules/' \
+            --exclude 'storage/app/' \
+            --exclude 'storage/logs/' \
+            --exclude 'storage/framework/' \
+            --exclude 'storage/pail/' \
+            --exclude 'bootstrap/cache/*.php' \
+            --exclude '.phpunit.result.cache' \
+            --exclude 'tests/' \
+            --exclude 'phpunit.xml' \
+            ./backend/ \
+            "hostinger-campus-api:${{ secrets.HOSTINGER_API_PATH }}/"
+
+      - name: Upload post-deploy script
+        run: |
+          scp ./deploy/hostinger/post-deploy.sh \
+            "hostinger-campus-api:${{ secrets.HOSTINGER_API_PATH }}/post-deploy.sh"
+          ssh hostinger-campus-api "chmod +x '${{ secrets.HOSTINGER_API_PATH }}/post-deploy.sh'"
+
+      - name: Run post-deploy
+        run: |
+          ssh hostinger-campus-api \
+            "cd '${{ secrets.HOSTINGER_API_PATH }}' && bash ./post-deploy.sh"
